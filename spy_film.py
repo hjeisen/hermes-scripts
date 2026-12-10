@@ -19,6 +19,7 @@ import urllib.request
 import urllib.parse
 import datetime
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -111,9 +112,10 @@ def split_message_into_chunks(content, chunk_size=1900):
 # Web fetching helpers
 # ---------------------------------------------------------------------------
 
-def fetch(url):
+def fetch(url, user_agent=None):
     """Fetch a URL and return decoded HTML text."""
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"})
+    ua = user_agent or "Mozilla/5.0 (X11; Linux x86_64)"
+    req = urllib.request.Request(url, headers={"User-Agent": ua})
     with urllib.request.urlopen(req, timeout=12) as resp:
         return resp.read().decode("utf-8", errors="ignore")
 
@@ -255,6 +257,29 @@ def _extract_genres(soup):
     return genres
 
 
+# Spy/espionage keyword patterns. Word boundaries keep "mole" from matching
+# inside "molecule"/"female" and keep "assassin" from matching unrelated words.
+SPY_GENRE_PATTERNS = [
+    r"\bspy", r"\bespionage\b", r"\bintelligence\b", r"\bsecret agent\b",
+    r"\bmi6\b", r"\bcia\b", r"\bkgb\b", r"\bundercover\b", r"\bcovert\b",
+    r"\bcold war\b", r"\bspymaster\b", r"\bmoles?\b", r"\bdefection\b",
+    r"\bdouble agent\b", r"\bspy thriller\b", r"\bspy fiction\b",
+    r"\bthriller\b", r"\bcrime\b", r"\bmystery\b", r"\bdetective\b",
+]
+
+SPY_SYNOPSIS_PATTERNS = [
+    r"\bspy(?:s|ies|ing)?\b", r"\bespionage\b", r"\bsecret agent",
+    r"\bmi6\b", r"\bcia\b", r"\bkgb\b", r"\bundercover\b", r"\bcovert\b",
+    r"\bcold war\b", r"\bspymaster\b", r"\bmoles?\b", r"\bdefection\b",
+    r"\bdouble agent\b", r"\bspy thriller\b", r"\bspy fiction\b",
+    r"\bassassin", r"\bassassination", r"\bindelligence agency\b",
+]
+
+
+def _matches_any(text, patterns):
+    return any(re.search(p, text, re.I) for p in patterns)
+
+
 def _is_spy_content(genres, synopsis):
     """
     Filter: keep titles that are likely spy/espionage-related films (and
@@ -270,37 +295,18 @@ def _is_spy_content(genres, synopsis):
     if not genres and not synopsis:
         return False
 
-    # Non-spy genres to exclude (only if the title has NO spy-adjacent genres)
-    anti_spy = ['comedy', 'fantasy', 'musical', 'romance', 'horror']
+    genre_text = " | ".join(genres or [])
+    anti_spy = ["comedy", "fantasy", "musical", "romance", "horror"]
 
     # Spy-related keyword check (more inclusive - includes thriller/crime/mystery)
-    spy_genres = [
-        'spy', 'espionage', 'intelligence', 'secret agent', 'MI6', 'CIA',
-        'KGB', 'undercover', 'covert', 'cold war', 'spymaster', 'mole',
-        'defection', 'double agent', 'spy thriller', 'spy fiction',
-        'thriller', 'crime', 'mystery', 'detective',
-    ]
-    has_spy_genre = any(any(kw in g.lower() for kw in spy_genres) for g in genres)
+    has_spy_genre = _matches_any(genre_text, SPY_GENRE_PATTERNS)
 
     # If the title has ONLY non-spy genres (no spy genres), reject
-    if not has_spy_genre:
-        anti_spy = ['comedy', 'fantasy', 'musical', 'romance', 'horror']
-        has_anti_spy = any(any(kw in g.lower() for kw in anti_spy) for g in genres)
-        if has_anti_spy:
-            # All genres are non-spy - reject
-            return False
+    if not has_spy_genre and _matches_any(genre_text, [re.escape(g) for g in anti_spy]):
+        return False
 
     # No clear genre classification - check synopsis for spy keywords
-    has_spy_synopsis = False
-    if synopsis:
-        synopsis_lower = synopsis.lower()
-        spy_keywords = [
-            'spy', 'espionage', 'secret agent', 'MI6', 'CIA', 'KGB',
-            'undercover', 'covert', 'cold war', 'spymaster', 'mole',
-            'defection', 'double agent', 'spy thriller', 'spy fiction',
-            'assassin', 'assassination', 'intelligence agency',
-        ]
-        has_spy_synopsis = any(kw in synopsis_lower for kw in spy_keywords)
+    has_spy_synopsis = bool(synopsis) and _matches_any(synopsis, SPY_SYNOPSIS_PATTERNS)
 
     return has_spy_synopsis
 
@@ -384,101 +390,69 @@ def get_netflix_detail(url):
 
 _TUBI_CATEGORIES = [
     "https://tubitv.com/category/action",
-    "https://tubitv.com/category/thriller",
     "https://tubitv.com/category/crime",
     "https://tubitv.com/category/mystery",
+    "https://tubitv.com/explore/thrillers",
 ]
+_TUBI_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 
 
 def _tubi_category_links():
-    """Return Tubi movie/series links from public category pages via Playwright."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except Exception:
-        return []
+    """Return Tubi movie/series links from public category pages via HTTP.
 
+    Tubi serves its category pages server-side, so no browser is needed.
+    """
     links = []
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, executable_path="/opt/hermes/tools/chromium-1208/chrome-linux64/chrome")
-            for url in _TUBI_CATEGORIES:
-                try:
-                    page = browser.new_page()
-                    page.goto(url)
-                    page.wait_for_load_state("networkidle", timeout=30000)
-                    for _ in range(5):
-                        page.evaluate("window.scrollBy(0, 800)")
-                        page.wait_for_timeout(500)
-                    items = page.evaluate("""
-(() => {
-  const seen = new Set();
-  const out = [];
-  document.querySelectorAll('a').forEach(a => {
-    const href = a.getAttribute('href') || '';
-    const text = a.innerText && a.innerText.trim();
-    if ((href.startsWith('/movies/') || href.startsWith('/series/')) && text && text.length > 3 && text.length < 80) {
-      if (!seen.has(href)) {
-        seen.add(href);
-        out.push({href, text});
-      }
-    }
-  });
-  return JSON.stringify(out);
-})()
-""")
-                    page.close()
-                    for item in json.loads(items):
-                        links.append("https://tubitv.com" + item["href"])
-                except Exception as e:
-                    print(f"[WARN] Tubi category failed ({url}): {e}")
-            browser.close()
+        for url in _TUBI_CATEGORIES:
+            html = fetch(url, user_agent=_TUBI_UA)
+            links.extend(
+                "https://tubitv.com" + href
+                for href in re.findall(r'href="(/movies/[^"?#]+|/series/[^"?#]+)"', html)
+            )
     except Exception as e:
-        print(f"[WARN] Tubi scrape failed: {e}")
+        print(f"[WARN] Tubi category scrape failed: {e}")
     return list(dict.fromkeys(links))
 
 
 def get_tubi_detail(url):
-    """Fetch a Tubi detail page and extract title/synopsis/genre from JSON-LD."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except Exception:
-        return None
+    """Fetch a Tubi detail page and extract title/synopsis/genre from JSON-LD.
 
+    Handles both movie and TV series pages. Every JSON-LD block is parsed
+    because Tubi emits separate WebPage/Movie (or TVSeries) graphs.
+    """
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, executable_path="/opt/hermes/tools/chromium-1208/chrome-linux64/chrome")
-            page = browser.new_page()
-            page.goto(url)
-            page.wait_for_load_state("networkidle", timeout=30000)
-            data = page.evaluate("""
-(() => {
-  const jsonLd = document.querySelector('script[type="application/ld+json"]');
-  if (jsonLd) {
-    try { return JSON.parse(jsonLd.innerText); } catch(e) { return null; }
-  }
-  return null;
-})()
-""")
-            page.close()
-            browser.close()
-
-        if data:
-            graph = data.get("@graph", [])
-            for node in graph:
-                if node.get("@type") == "Movie":
-                    title = node.get("name")
-                    synopsis = node.get("description")
-                    genres = node.get("genre", [])
-                    is_free = node.get("isAccessibleForFree", False)
-                    return {
-                        "title": title,
-                        "channel": "Tubi (Free)" if is_free else "Tubi (Subscription)",
-                        "synopsis": synopsis[:300] if synopsis else None,
-                        "type": "free_streaming" if is_free else "subscription",
-                        "genres": genres if isinstance(genres, list) else [genres] if genres else [],
-                    }
+        html = fetch(url, user_agent=_TUBI_UA)
     except Exception as e:
         print(f"[WARN] Tubi detail failed for {url}: {e}")
+        return None
+
+    for raw in re.findall(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S | re.I):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        nodes = data.get("@graph", []) if isinstance(data, dict) else [data]
+        for node in nodes:
+            if node.get("@type") not in ("Movie", "TVSeries"):
+                continue
+            title = node.get("name")
+            if not title:
+                continue
+            genres = node.get("genre") or []
+            if isinstance(genres, str):
+                genres = [genres]
+            # Tubi is free ad-supported; treat a missing flag as free.
+            is_free = node.get("isAccessibleForFree", True)
+            return {
+                "title": title,
+                "channel": "Tubi (Free)" if is_free else "Tubi (Subscription)",
+                "synopsis": (node.get("description") or "")[:400] or None,
+                "type": "free_streaming" if is_free else "subscription",
+                "genres": genres,
+            }
+    print(f"[WARN] Tubi detail had no Movie/TVSeries JSON-LD: {url}")
     return None
 
 
@@ -495,12 +469,15 @@ def fetch_streaming_content(query, category="movies"):
             info["source"] = "netflix.com"
             results.append(info)
 
-    # 2. Tubi public categories (action/thriller/crime/mystery)
-    for url in _tubi_category_links()[:40]:
-        info = get_tubi_detail(url)
-        if info:
-            info["source"] = "tubi.com"
-            results.append(info)
+    # 2. Tubi public categories (action/crime/mystery/thrillers)
+    tubi_links = _tubi_category_links()
+    if tubi_links:
+        with ThreadPoolExecutor(max_workers=12) as executor:
+            tubi_results = list(executor.map(get_tubi_detail, tubi_links))
+        for info in tubi_results:
+            if info:
+                info["source"] = "tubi.com"
+                results.append(info)
 
     # Dedupe by title
     seen = set()
