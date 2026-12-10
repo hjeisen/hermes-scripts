@@ -7,9 +7,10 @@ Searches for spy films & TV series newly added to streaming services
 Reports channel, air date, and short synopsis to Discord weekly.
 
 Data sources (extracted from live pages):
-  - JustWatch (movies + TV)  -> real titles, year, rating, availability,
-                                synopsis via detail pages
+  - JustWatch (movies + TV 'new' listings) -> real titles, year, providers,
+                                            synopsis, availability
   - Netflix (genre 2477)     -> real spy-film titles
+  - Tubi public categories   -> free movie/series titles
 """
 import sys
 import os
@@ -169,14 +170,14 @@ def _soup(html):
 # JustWatch extraction
 # ---------------------------------------------------------------------------
 
-def _justwatch_movie_links(query, category):
+def _justwatch_movie_links(query, category, limit=16):
     """
     Return a list of JustWatch detail URLs for spy-adjacent movies/TV.
 
     Uses the 'new' listing page (recently added titles) rather than the
     search URL, since the search URL does not filter by keyword.
 
-    Returns up to 16 URLs.
+    Returns up to `limit` URLs.
     """
     urls = []
     try:
@@ -194,50 +195,105 @@ def _justwatch_movie_links(query, category):
                 if not href.startswith(("http://", "https://")):
                     href = "https://www.justwatch.com" + href
                 urls.append(href)
-        return list(dict.fromkeys(urls))[:16]
+        return list(dict.fromkeys(urls))[:limit]
     except Exception as e:
         print(f"[WARN] JustWatch 'new' listing failed ({category}): {e}")
         return urls
 
 
+def _justwatch_movie_node(html):
+    """Return the schema.org Movie/TVSeries node from a JustWatch page."""
+    for raw in re.findall(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S | re.I):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        nodes = data.get("@graph", []) if isinstance(data, dict) else []
+        main = data.get("mainEntity") if isinstance(data, dict) else None
+        if isinstance(main, list):
+            nodes = main + nodes
+        elif isinstance(main, dict):
+            nodes = [main] + nodes
+        for node in nodes:
+            if isinstance(node, dict) and node.get("@type") in ("Movie", "TVSeries") and node.get("name"):
+                return node
+    return None
+
+
+def _normalize_provider(name):
+    """Collapse JustWatch's duplicate Amazon listings into one service."""
+    low = name.lower()
+    if "amazon prime video" in low or low.strip() == "amazon video":
+        return "Amazon Prime Video"
+    return name.strip()
+
+
+def _justwatch_provider_names(soup):
+    """Provider service names shown on a JustWatch detail page."""
+    providers = []
+    for img in soup.find_all("img", class_="provider-icon"):
+        name = _normalize_provider(img.get("alt") or img.get("title") or "")
+        if name and name not in providers:
+            providers.append(name)
+    return providers
+
+
+def _justwatch_channel(providers):
+    """Human-readable channel label listing the services carrying the title."""
+    if not providers:
+        return "JustWatch (Free/Subscription)"
+    label = "JustWatch: " + ", ".join(providers[:3])
+    if len(providers) > 3:
+        label += f" +{len(providers) - 3}"
+    return label
+
+
 def get_justwatch_detail(url):
     """
-    Extract title, synopsis, availability, rating, and genre tags from a JustWatch
-    detail page (performed in two HTTP round-trips: search -> detail).
+    Extract title, synopsis, genres, rating, and providers from a JustWatch
+    detail page (performed in two HTTP round-trips: listing -> detail).
     """
     try:
         html = fetch(url)
         soup = _soup(html)
         text = soup.get_text(" ", strip=True)
+        node = _justwatch_movie_node(html)
 
-        # Title with year, e.g. "Barbie (2003)"; use re.search (not match)
-        title = None
-        m = re.search(r"^(.+?)\s*\(\s*(\d{4})\s*\)", text)
-        if m:
-            title = m.group(1).strip() + " (" + m.group(2) + ")"
+        if node:
+            title = node.get("name")
+            synopsis = (node.get("description") or "").strip()[:400] or None
+            genres = node.get("genre") or []
+            if isinstance(genres, str):
+                genres = [g.strip() for g in genres.split(",") if g.strip()]
+            elif isinstance(genres, list):
+                genres = [g for g in genres if g]
+        else:
+            # Fallback for pages without schema.org Movie/TVSeries data
+            title = None
+            og_title = soup.find("meta", property="og:title")
+            if og_title and og_title.get("content"):
+                title = og_title["content"].strip()
+            synopsis = _extract_justwatch_synopsis(text, soup)
+            genres = _extract_genres(soup)
 
-        # Synopsis
-        synopsis = _extract_justwatch_synopsis(text, soup)
-
-        # Availability tier
         availability = "subscription"
-        if "Watch for free" in text:
+        if "Watch for free" in text or "Stream Free" in text:
             availability = "free"
-        elif "Stream Free" in text:
-            availability = "free"
+        providers = _justwatch_provider_names(soup)
+        if availability != "free":
+            lowered = " ".join(providers).lower()
+            if any(k in lowered for k in ("tubi", "pluto", "roku", "plex",
+                                         "youtube free", "freevee", "crackle")):
+                availability = "free"
 
-        # Rating, e.g. "6.8 (710k)"
         rating = None
         m = re.search(r"(\d+\.\d+)\s*\(\s*\d+k", text)
         if m:
             rating = m.group(1)
 
-        # Genres, e.g. "Action Thriller, Mystery Thriller" or "Comedy, Fantasy, Live Action"
-        genres = _extract_genres(soup)
-
         return {
             "title": title,
-            "channel": "JustWatch (Free/Subscription)",
+            "channel": _justwatch_channel(providers),
             "synopsis": synopsis,
             "rating": rating,
             "type": "free_streaming" if availability == "free" else "subscription",
@@ -246,6 +302,21 @@ def get_justwatch_detail(url):
     except Exception as e:
         print(f"[WARN] JustWatch detail failed for {url}: {e}")
         return None
+
+
+def _justwatch_results(category, limit=40):
+    """Fetch and label JustWatch 'new' titles for a category (parallel)."""
+    urls = _justwatch_movie_links("spy film", category, limit=limit)
+    if not urls:
+        return []
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(get_justwatch_detail, urls))
+    out = []
+    for info in results:
+        if info:
+            info["source"] = "justwatch.com"
+            out.append(info)
+    return out
 
 
 def _extract_genres(soup):
@@ -508,6 +579,11 @@ def fetch_streaming_content(query, category="movies"):
         info = get_netflix_detail(url)
         if info:
             info["source"] = "netflix.com"
+            results.append(info)
+
+    # 1b. JustWatch aggregator — new releases labeled with every provider
+    for category in ("movies", "tv"):
+        for info in _justwatch_results(category):
             results.append(info)
 
     # 2. Tubi public categories (action/crime/mystery/thrillers)
