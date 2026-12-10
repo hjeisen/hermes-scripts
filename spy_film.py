@@ -12,6 +12,7 @@ Data sources (extracted from live pages):
   - Netflix (genre 2477)     -> real spy-film titles
 """
 import sys
+import os
 import json
 import re
 from bs4 import BeautifulSoup
@@ -27,6 +28,46 @@ from concurrent.futures import ThreadPoolExecutor
 
 # Discord webhook (same pattern as Mr. Moneyball & Gmail Monitor)
 DISCORD_WEBHOOK = "https://discord.com/api/webhooks/1562297021052756018/ZdpN_hbS261Q210n2MP3zv5MM5S5X5lqbsEJa68kT7JC1lSyMbRm_CHVerHyRwFgKpDf"
+
+# Seen-title history so the weekly report only shows new additions.
+# Override with SPY_FILM_STATE for testing.
+STATE_FILE = os.environ.get("SPY_FILM_STATE", "/opt/data/cron/output/spy_film_seen.json")
+
+
+def _title_key(item):
+    """Normalize a title for history comparisons (collapse whitespace)."""
+    return " ".join((item.get("title") or "").split())
+
+
+def load_seen(path=None):
+    """Return the set of titles already reported."""
+    path = path or STATE_FILE
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return set(data.get("seen", {}).keys())
+        return set(data)
+    except FileNotFoundError:
+        return set()
+    except Exception as e:
+        print(f"[WARN] Could not read seen-state ({path}): {e}")
+        return set()
+
+
+def save_seen(seen, path=None):
+    """Persist seen titles (atomic write)."""
+    path = path or STATE_FILE
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {"seen": {t: datetime.date.today().isoformat() for t in sorted(seen)}}
+        with open(tmp, "w") as f:
+            json.dump(payload, f, indent=1)
+        os.replace(tmp, path)
+    except Exception as e:
+        print(f"[WARN] Could not write seen-state ({path}): {e}")
+
 
 # Spy fiction authors to search for
 SPY_AUTHORS = [
@@ -498,7 +539,7 @@ def fetch_streaming_content(query, category="movies"):
 # Discord message builder
 # ---------------------------------------------------------------------------
 
-def build_discord_message(content_list):
+def build_discord_message(content_list, total_count=None):
     """
     Build a Discord-formatted message with channel, air date, and synopsis.
     """
@@ -514,7 +555,9 @@ def build_discord_message(content_list):
     # Summary
     lines.append("---")
     lines.append("📊 **SUMMARY**")
-    lines.append(f"📺 Content items found: {len(content_list)}")
+    lines.append(f"🆕 New since last check: {len(content_list)}")
+    if total_count is not None and total_count != len(content_list):
+        lines.append(f"📚 Tracked catalog: {total_count}")
     lines.append("")
 
     # Content List
@@ -571,9 +614,25 @@ def run_spy_film(dry_run=False):
     print("\n📡 Searching streaming services for spy content...")
     content_list = fetch_streaming_content("spy film", "movies")
 
+    # Only report titles that are not in the seen-history
+    seen = load_seen()
+    new_items = [u for u in content_list if _title_key(u) not in seen]
+    print(f"\n📊 {len(new_items)} new of {len(content_list)} tracked titles")
+
+    if not new_items:
+        print("\n⏸️  No new spy titles since last run — skipping Discord delivery")
+        print(f"\n✅ Spy Film run complete at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        return {
+            "success": True,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "content_count": len(content_list),
+            "new_count": 0,
+            "results": [],
+        }
+
     # Build message
     print("\n📝 Building Discord message...")
-    message = build_discord_message(content_list)
+    message = build_discord_message(new_items, total_count=len(content_list))
 
     print("\n" + message)
 
@@ -582,11 +641,14 @@ def run_spy_film(dry_run=False):
         print("\n📤 Delivering to Discord...")
         success = send_discord_message(DISCORD_WEBHOOK, message)
         if success:
-            print("✅ Successfully delivered to Discord")
+            # Only advance history after a successful delivery
+            seen.update(_title_key(u) for u in content_list if u.get("title"))
+            save_seen(seen)
+            print("✅ Successfully delivered to Discord (history updated)")
         else:
-            print("⚠️ Failed to deliver to Discord")
+            print("⚠️ Failed to deliver to Discord (history not updated)")
     else:
-        print("\n⏸️  Dry run — skipping Discord delivery")
+        print("\n⏸️  Dry run — skipping Discord delivery and history update")
 
     print(f"\n✅ Spy Film run complete at {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
@@ -594,7 +656,8 @@ def run_spy_film(dry_run=False):
         "success": True,
         "timestamp": datetime.datetime.now().isoformat(),
         "content_count": len(content_list),
-        "results": content_list,
+        "new_count": len(new_items),
+        "results": new_items,
     }
 
 
