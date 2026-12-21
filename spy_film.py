@@ -568,6 +568,151 @@ def get_tubi_detail(url):
     return None
 
 
+def _pluto_tv_links():
+    """Return Pluto TV title links from its public listing pages."""
+    links = []
+    try:
+        urls = [
+            "https://pluto.tv/en/latest/movies/",
+            "https://pluto.tv/en/latest/tv/",
+        ]
+        for url in urls:
+            html = fetch(url, user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+            for href in re.findall(r'href="(/en/[^"?#]+/watch/[^"?#]+|/en/[^"?#]+)"', html):
+                links.append("https://pluto.tv" + href)
+    except Exception as e:
+        print(f"[WARN] Pluto TV listing failed: {e}")
+    return list(dict.fromkeys(links))
+
+
+def get_pluto_tv_detail(url):
+    """Fetch a Pluto TV detail page and extract title/synopsis from JSON-LD."""
+    try:
+        html = fetch(url, user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+    except Exception as e:
+        print(f"[WARN] Pluto TV detail failed for {url}: {e}")
+        return None
+    for raw in re.findall(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S | re.I):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        nodes = data.get("@graph", []) if isinstance(data, dict) else [data]
+        for node in nodes:
+            if node.get("@type") not in ("Movie", "TVSeries"):
+                continue
+            title = node.get("name")
+            if not title:
+                continue
+            genres = node.get("genre") or []
+            if isinstance(genres, str):
+                genres = [genres]
+            is_free = node.get("isAccessibleForFree", True)
+            return {
+                "title": title,
+                "channel": "Pluto TV (Free)" if is_free else "Pluto TV (Subscription)",
+                "synopsis": (node.get("description") or "")[:400] or None,
+                "type": "free_streaming" if is_free else "subscription",
+                "genres": genres,
+            }
+    print(f"[WARN] Pluto TV detail had no Movie/TVSeries JSON-LD: {url}")
+    return None
+
+
+def _roku_channel_links():
+    """Return Roku Channel title links from its public listing page."""
+    links = []
+    try:
+        url = "https://therokuchannel.roku.com/listings"
+        html = fetch(url, user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+        for href in re.findall(r'href="(/watch/[^"?#]+)"', html):
+            links.append("https://therokuchannel.roku.com" + href)
+    except Exception as e:
+        print(f"[WARN] Roku Channel listing failed: {e}")
+    return list(dict.fromkeys(links))
+
+
+def get_roku_detail(url):
+    """Fetch a Roku Channel detail page and extract title/synopsis from JSON-LD."""
+    try:
+        html = fetch(url, user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+    except Exception as e:
+        print(f"[WARN] Roku detail failed for {url}: {e}")
+        return None
+    for raw in re.findall(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S | re.I):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        nodes = data.get("@graph", []) if isinstance(data, dict) else [data]
+        for node in nodes:
+            if node.get("@type") not in ("Movie", "TVSeries"):
+                continue
+            title = node.get("name")
+            if not title:
+                continue
+            genres = node.get("genre") or []
+            if isinstance(genres, str):
+                genres = [genres]
+            is_free = node.get("isAccessibleForFree", True)
+            return {
+                "title": title,
+                "channel": "Roku Channel (Free)" if is_free else "Roku Channel (Subscription)",
+                "synopsis": (node.get("description") or "")[:400] or None,
+                "type": "free_streaming" if is_free else "subscription",
+                "genres": genres,
+            }
+    print(f"[WARN] Roku detail had no Movie/TVSeries JSON-LD: {url}")
+    return None
+
+
+def _disney_plus_links():
+    """Return Disney+ title links from its public page."""
+    links = []
+    try:
+        url = "https://www.disneyplus.com/"
+        html = fetch(url, user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+        for href in re.findall(r'href="(/titles/[^"?#]+)"', html):
+            links.append("https://www.disneyplus.com" + href)
+    except Exception as e:
+        print(f"[WARN] Disney+ listing failed: {e}")
+    return list(dict.fromkeys(links))
+
+
+def get_disney_plus_detail(url):
+    """Fetch a Disney+ detail page and extract title/synopsis from JSON-LD."""
+    try:
+        html = fetch(url, user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+    except Exception as e:
+        print(f"[WARN] Disney+ detail failed for {url}: {e}")
+        return None
+    for raw in re.findall(r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S | re.I):
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        nodes = data.get("@graph", []) if isinstance(data, dict) else [data]
+        for node in nodes:
+            if node.get("@type") not in ("Movie", "TVSeries"):
+                continue
+            title = node.get("name")
+            if not title:
+                continue
+            genres = node.get("genre") or []
+            if isinstance(genres, str):
+                genres = [genres]
+            is_free = node.get("isAccessibleForFree", True)
+            return {
+                "title": title,
+                "channel": "Disney+ (Free)" if is_free else "Disney+ (Subscription)",
+                "synopsis": (node.get("description") or "")[:400] or None,
+                "type": "subscription" if not is_free else "free_streaming",
+                "genres": genres,
+            }
+    print(f"[WARN] Disney+ detail had no Movie/TVSeries JSON-LD: {url}")
+    return None
+
+
 def fetch_streaming_content(query, category="movies"):
     """
     Gather spy-film results from live sources (titles, channel, synopsis).
@@ -596,6 +741,27 @@ def fetch_streaming_content(query, category="movies"):
                 info["source"] = "tubi.com"
                 results.append(info)
 
+    # 3. Roku Channel and Pluto TV (additional free services)
+    roku_links = _roku_channel_links()
+    if roku_links:
+        with ThreadPoolExecutor(max_workers=12) as executor:
+            roku_results = list(executor.map(get_roku_detail, roku_links))
+        for info in roku_results:
+            if info:
+                info["source"] = "rokuchannel.roku.com"
+                results.append(info)
+
+    pluto_links = _pluto_tv_links()
+    if pluto_links:
+        with ThreadPoolExecutor(max_workers=12) as executor:
+            pluto_results = list(executor.map(get_pluto_tv_detail, pluto_links))
+        for info in pluto_results:
+            if info:
+                info["source"] = "pluto.tv"
+                results.append(info)
+
+    # JustWatch already aggregates Disney+ (and other) providers in its new
+    # listings, so we rely on the JustWatch results rather than scraping Disney+ directly.
     # Dedupe by title
     seen = set()
     unique = []
